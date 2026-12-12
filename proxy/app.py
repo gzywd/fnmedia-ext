@@ -183,6 +183,20 @@ async def _access(request: Request, call_next):
         _log.info("%s %s -> %s", request.method,
                   (p + ("?" + request.url.query if request.url.query else ""))[:120],
                   resp.status_code)
+    # 临时诊断（2026-12-12）：播放路径记录 UA/Origin，区分 App 与网页客户端
+    if p.startswith(ONLINE_PREFIX) or p.startswith("/chartplay") or p in (
+            "/v/api/v1/stream", "/v/api/v1/stream/list", "/v/api/v1/play/play",
+            "/v/api/v1/play/info", "/v/api/v1/media/range") or \
+            p.startswith("/v/api/v1/media/range/") or \
+            p.startswith("/v/api/v1/stream/list/"):
+        _log.info("[dbg] %s %s UA=%r Origin=%r Range=%r Accept=%r ct=%r cl=%r",
+                  request.method, p[:90],
+                  (request.headers.get("user-agent") or "")[:90],
+                  request.headers.get("origin") or "",
+                  request.headers.get("range") or "",
+                  (request.headers.get("accept") or "")[:60],
+                  resp.headers.get("content-type") or "",
+                  resp.headers.get("content-length") or "")
     return resp
 
 
@@ -763,9 +777,8 @@ def _fastest_line(og: str) -> str:
     return pool[0] if pool else ""
 
 
-def _chart_play_redirect(request: Request, og: str, ep_idx: int | None = None,
-                         line: str = ""):
-    """chartplay 共用出口：解析出的 og（+可选集序号）-> 302 到 HLS preset。"""
+def _chart_mg(og: str, ep_idx: int | None = None) -> str:
+    """榜单在线 guid -> 对应的 media guid（电影取正片，剧集取指定/续播集）。"""
     mg = ""
     brief = store.get_title_by_guid(og)
     if ep_idx is not None:
@@ -780,6 +793,13 @@ def _chart_play_redirect(request: Request, og: str, ep_idx: int | None = None,
             mg = ep_media_guid(target_eg or egs[0])
     if not mg:
         mg = media_guid(og)
+    return mg
+
+
+def _chart_play_redirect(request: Request, og: str, ep_idx: int | None = None,
+                         line: str = ""):
+    """chartplay 共用出口：解析出的 og（+可选集序号）-> 302 到 HLS preset。"""
+    mg = _chart_mg(og, ep_idx)
     url = f"{str(request.base_url).rstrip('/')}{ONLINE_PREFIX}/{mg}/preset.m3u8"
     # 选线：优先传入的已验证线路，其次按实测速度，最后兜底 best_line
     best = line or _fastest_line(og) or store.best_line(og)
@@ -811,7 +831,16 @@ async def chartplay(guid: str, request: Request):
             line = await _validated_line(request, real, None, _line_pool(real))
     # 点谁热谁附近：顺带预热同榜单相邻 5 部，下次点隔壁就是秒开
     _schedule_neighbor_warm(guid)
-    return _chart_play_redirect(request, real, line=line)
+    mg = _chart_mg(real, 0)
+    picked = _picked_from(mg, line, 0)
+    if not picked:
+        return Response("not found", status_code=404)
+    # App/mediasrv 的 strm 直连不认 HLS → 渐进式 MKV；网页继续给 HLS 清单。
+    if _wants_progressive(request) and not request.scope.get("fnmedia_force_hls"):
+        return await _relay_mkv(picked, request)
+    # 直接返回媒体清单（200）。官方 mediasrv 对 strm 的 302 会判“STRM 直连播放异常(-99985)”，
+    # 原生播放器也不解析 master，所以这里跳过 preset/302，一次性给出可播清单。
+    return await _render_main(mg, picked, request)
 
 
 @app.get("/chartplay/{guid}/ep{num}.m3u8")
@@ -834,7 +863,182 @@ async def chartplay_ep(guid: str, num: str, request: Request):
             real = fresh
             line = await _validated_line(request, real, n, _line_pool(real))
     _schedule_neighbor_warm(guid)
-    return _chart_play_redirect(request, real, ep_idx=n, line=line)
+    mg = _chart_mg(real, n)
+    picked = _picked_from(mg, line, n)
+    if not picked:
+        return Response("not found", status_code=404)
+    if _wants_progressive(request) and not request.scope.get("fnmedia_force_hls"):
+        return await _relay_mkv(picked, request)
+    return await _render_main(mg, picked, request)
+
+
+@app.get("/chartplay/{guid}/main.m3u8")
+async def chartplay_main(guid: str, request: Request):
+    """App 的 strm 通道会把文件名替换成 main.m3u8 再取（实测）
+    —— strm 改写成 /chartplay/<guid>/main.m3u8；名字是清单，这里始终给 HLS。"""
+    request.scope["fnmedia_force_hls"] = True
+    return await chartplay(guid, request)
+
+
+@app.get("/chartplay/{guid}/ep{num}/main.m3u8")
+async def chartplay_ep_main(guid: str, num: str, request: Request):
+    request.scope["fnmedia_force_hls"] = True
+    return await chartplay_ep(guid, num, request)
+
+
+@app.head("/chartplay/{guid}/ep{num}/main.m3u8")
+async def chartplay_ep_main_head(guid: str, num: str, request: Request):
+    return Response(status_code=200, headers={
+        "Content-Type": "application/vnd.apple.mpegurl",
+        "Cache-Control": "no-cache",
+        "Access-Control-Allow-Origin": "*"})
+
+
+@app.head("/chartplay/{guid}/main.m3u8")
+async def chartplay_main_head(guid: str, request: Request):
+    ct = "application/vnd.apple.mpegurl"
+    return Response(status_code=200, headers={
+        "Content-Type": ct, "Cache-Control": "no-cache",
+        "Access-Control-Allow-Origin": "*"})
+
+
+# 官方 mediasrv 探测 strm 时先发 HEAD；FastAPI 的 GET 路由不自动挂 HEAD，
+# 请求会落到兜底路由被透传给官方（返回 SPA HTML）→ 判 STRM 异常(-99985)。
+# 这里显式应答 HEAD，给出正确的 HLS Content-Type，不触发清单构建。
+@app.head("/chartplay/{guid}.m3u8")
+@app.head("/chartplay/{guid}")
+async def chartplay_head(guid: str, request: Request):
+    ct = ("video/mp4" if _wants_progressive(request)
+          else "application/vnd.apple.mpegurl")
+    h = {"Content-Type": ct, "Cache-Control": "no-cache",
+         "Access-Control-Allow-Origin": "*"}
+    if ct.startswith("video/"):
+        h["Accept-Ranges"] = "none"
+    return Response(status_code=200, headers=h)
+
+
+@app.head("/chartplay/{guid}/ep{num}.m3u8")
+@app.head("/chartplay/{guid}/ep{num}")
+async def chartplay_ep_head(guid: str, num: str, request: Request):
+    ct = ("video/mp4" if _wants_progressive(request)
+          else "application/vnd.apple.mpegurl")
+    h = {"Content-Type": ct, "Cache-Control": "no-cache",
+         "Access-Control-Allow-Origin": "*"}
+    if ct.startswith("video/"):
+        h["Accept-Ranges"] = "none"
+    return Response(status_code=200, headers=h)
+
+
+@app.head(f"{ONLINE_PREFIX}/{{mg}}/main.m3u8")
+@app.head(f"{ONLINE_PREFIX}/{{mg}}/preset.m3u8")
+async def hls_head(mg: str):
+    return Response(status_code=200,
+                    headers={"Content-Type": "application/vnd.apple.mpegurl",
+                             "Cache-Control": "no-cache",
+                             "Access-Control-Allow-Origin": "*"})
+
+
+def _wants_progressive(request: Request) -> bool:
+    """App/mediasrv 的 strm 直连不支持 HLS，需要渐进式封装；
+    浏览器（网页 hls.js）继续走媒体清单。"""
+    ua = (request.headers.get("user-agent") or "").lower()
+    if not ua:
+        return True
+    browser = any(k in ua for k in ("mozilla", "chrome", "safari",
+                                    "firefox", "edg/"))
+    return not browser
+
+
+async def _relay_mkv(picked: dict, request: Request):
+    """ffmpeg remux 源 HLS 为 MKV 渐进流（-c copy，不转码），边生成边下发。"""
+    await _resolve_if_needed(picked, request)
+    src = picked.get("url") or ""
+    if not re.search(r"\.m3u8(\?|$)", src, re.I):
+        return RedirectResponse(src, status_code=302)
+    args = ["ffmpeg", "-hide_banner", "-loglevel", "error", "-nostdin"]
+    hdr = picked.get("headers") or {}
+    if hdr.get("Referer"):
+        args += ["-referer", hdr["Referer"]]
+    if hdr.get("User-Agent"):
+        args += ["-user_agent", hdr["User-Agent"]]
+    args += ["-analyzeduration", "20000000", "-probesize", "20000000",
+             "-i", src, "-map", "0:v:0?", "-map", "0:a:0?",
+             "-c", "copy", "-bsf:a", "aac_adtstoasc",
+             "-f", "mp4", "-movflags",
+             "frag_keyframe+empty_moov+default_base_moof", "pipe:1"]
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            *args, stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.DEVNULL)
+    except Exception as exc:
+        _log.warning("[relay] ffmpeg 启动失败: %r", exc)
+        return Response(f"relay fail {type(exc).__name__}", status_code=502)
+
+    async def gen():
+        try:
+            while True:
+                chunk = await proc.stdout.read(262144)
+                if not chunk:
+                    break
+                yield chunk
+        finally:
+            try:
+                if proc.returncode is None:
+                    proc.kill()
+            except Exception:
+                pass
+
+    return StreamingResponse(
+        gen(), media_type="video/mp4",
+        headers={"Access-Control-Allow-Origin": "*",
+                 "Cache-Control": "no-cache", "Accept-Ranges": "none"})
+
+
+
+
+async def _fix_direct_links(request: Request, resp: Response) -> Response:
+    """飞牛 0.9.x 的 strm 直连不支持 HLS（社区/LibreTV 实测）。
+    /stream 返回的 direct_link_qualities[].url 若是 m3u8 必须置 is_m3u8=true，
+    否则播放器按“文件”处理直接报 -99985。quark 的 .mp4 落地成 HLS 也在这里纠正。"""
+    import json
+    try:
+        data = json.loads(resp.body)
+    except Exception:
+        return resp
+    d = data.get("data") if isinstance(data, dict) else None
+    if not isinstance(d, dict):
+        return resp
+    qs = d.get("direct_link_qualities") or []
+    if not isinstance(qs, list):
+        return resp
+    changed = False
+    for q in qs:
+        if not isinstance(q, dict):
+            continue
+        u = str(q.get("url") or "")
+        if not u:
+            continue
+        is_hls = "/chartplay/" in u or u.split("?")[0].lower().endswith(".m3u8")
+        if not is_hls and u.startswith("http"):
+            try:
+                r = await ext_client(request).get(u, headers={"Range": "bytes=0-1"},
+                                                follow_redirects=True, timeout=4)
+                ct = (r.headers.get("content-type") or "").lower()
+                is_hls = "mpegurl" in ct or "m3u8" in ct
+            except Exception:
+                pass
+        if is_hls and not q.get("is_m3u8"):
+            q["is_m3u8"] = True
+            changed = True
+    _log.info("[stream-q] %s", json.dumps(
+        {k: d.get(k) for k in ("is_direct_link", "direct_link_enable",
+                               "direct_link_qualities", "cloud_storage_info")},
+        ensure_ascii=False)[:1200])
+    if changed:
+        _log.info("[stream] 标记 is_m3u8: %s", [str(q.get("url"))[:70] for q in qs])
+        return JSONResponse(data, status_code=resp.status_code,
+                            headers={"Content-Type": "application/json; charset=utf-8"})
+    return resp
 
 
 @app.get("/v/api/v1/search/list")
@@ -1000,6 +1204,7 @@ async def play_info(request: Request):
                 guid = _og
                 break
     if not brief:
+        _log.info("[dbg-fwd] play/info guid=%r", guid)
         return await forward_upstream(request)
     # 多集（TV）：标题播放键 → 智能续播（没看过=第1集；看过未看完=该集+进度；
     # 已看完=下一集）。返回该集的 play info，后续 stream/play 都按集走。
@@ -1101,7 +1306,14 @@ async def stream_post(request: Request):
     mg = body.get("media_guid") or body.get("video_guid") or ""
     target = store.resolve_media_guid(mg)
     if not target:
-        return await forward_upstream(request)
+        _log.info("[dbg-fwd] stream mg=%r body=%r", mg,
+                  {k: body.get(k) for k in ("item_guid", "media_guid", "video_guid", "guid")})
+        r = await forward_upstream(request)
+        try:
+            _log.info("[stream-body] %s", bytes(r.body)[:900].decode("utf-8", "ignore"))
+        except Exception:
+            pass
+        return await _fix_direct_links(request, r)
     if target.get("kind") == "episode":
         sl = inj.episode_stream_list(target)
     else:
@@ -1128,6 +1340,9 @@ async def play_play(request: Request):
     mg = body.get("media_guid") or body.get("video_guid") or ""
     base_target = store.resolve_media_guid(mg)
     if not base_target:
+        _log.info("[dbg-fwd] play/play mg=%r video=%r body=%r", mg,
+                  body.get("video_guid"),
+                  {k: body.get(k) for k in ("item_guid", "media_guid", "video_guid", "guid")})
         return await forward_upstream(request)
     # 播放器「清晰度/线路」菜单切换时会带我们编码的 bitrate，据此选线路
     choices = _line_choices(base_target)
@@ -1224,12 +1439,11 @@ async def media_range(mg: str, request: Request):
     q = urllib.parse.urlencode({"line": target.get("line", ""),
                                 "index": target.get("index", 0)})
     if re.search(r"\.m3u8(\?|$)", src_url, re.I):
-        master = ("#EXTM3U\n#EXT-X-VERSION:3\n"
-                  "#EXT-X-STREAM-INF:BANDWIDTH=2000000,RESOLUTION=1920x1080\n"
-                  f"{ONLINE_PREFIX}/{mg}/main.m3u8?{q}\n")
-        return Response(master, media_type="application/vnd.apple.mpegurl",
-                        headers={"Cache-Control": "no-cache",
-                                 "Access-Control-Allow-Origin": "*"})
+        # 直接给媒体清单（部分原生播放器不解析 master）
+        return RedirectResponse(f"{ONLINE_PREFIX}/{mg}/main.m3u8?{q}",
+                                status_code=302,
+                                headers={"Cache-Control": "no-cache",
+                                         "Access-Control-Allow-Origin": "*"})
     return RedirectResponse(f"{ONLINE_PREFIX}/{mg}/direct?{q}", status_code=302)
 
 
@@ -1379,9 +1593,28 @@ def _pick_episode(mg: str, request: Request) -> dict | None:
     return store.resolve_episode(og, request.query_params.get("line"), index)
 
 
-def _seg_url(mg: str, absolute: str, qs: str = "") -> str:
+def _picked_from(mg: str, line: str | None = None, index: int = 0) -> dict | None:
+    """按指定线路/集序取播放目标（供 chartplay 直接渲染媒体清单用）。"""
+    t = store.resolve_media_guid(mg)
+    if not t:
+        return None
+    if not line:
+        return t
+    if t.get("kind") == "episode" and t.get("ep_guid"):
+        return store.get_episode_target(t["ep_guid"], line) or t
+    r = store.resolve_episode(t["online_guid"], line, index or 0)
+    if not r:
+        return t
+    return dict(r, online_guid=t["online_guid"], ep_guid="", kind="title")
+
+
+def _seg_url(mg: str, absolute: str, qs: str = "", base: str = "") -> str:
+    # 路径必须带 .ts 扩展名：飞牛播放器 1.13 / ffmpeg 系 HLS 解析器会拒绝
+    # 无扩展名的分片 URL（"not in allowed_segment_extensions"→Invalid data）。
+    # base 非空时输出完整绝对 URL——部分原生 strm 播放器只认绝对地址。
     suffix = f"&{qs}" if qs else ""
-    return f"{ONLINE_PREFIX}/{mg}/seg?u={b64e(absolute)}{suffix}"
+    prefix = base.rstrip("/") if base else ""
+    return f"{prefix}{ONLINE_PREFIX}/{mg}/seg.ts?u={b64e(absolute)}{suffix}"
 
 
 async def _resolve_if_needed(picked: dict, request: Request) -> dict:
@@ -1433,10 +1666,14 @@ async def hls_preset(mg: str, request: Request):
         return "main.m3u8?" + urllib.parse.urlencode(q)
 
     if len(hls_targets) == 1:
-        # 单线路：保持原有清晰度写法
-        master = ("#EXTM3U\n#EXT-X-VERSION:3\n"
-                  "#EXT-X-STREAM-INF:BANDWIDTH=2000000,RESOLUTION=1920x1080\n"
-                  f"{variant_uri(hls_targets[0])}\n")
+        # 单线路：直接 302 到媒体清单。飞牛 App 的原生播放器（UA=trim_player）
+        # 不解析 master（日志：连拉两次 preset 200 后放弃），顶层给 media playlist 才能起播。
+        q = {"index": idx, "line": hls_targets[0]["line"]}
+        return RedirectResponse(
+            f"{ONLINE_PREFIX}/{mg}/main.m3u8?{urllib.parse.urlencode(q)}",
+            status_code=302,
+            headers={"Cache-Control": "no-cache",
+                     "Access-Control-Allow-Origin": "*"})
     else:
         # 多线路：无 RESOLUTION 的变体，飞牛 HLS 播放器呈现为可切换「线路」
         out = ["#EXTM3U", "#EXT-X-VERSION:3"]
@@ -1452,7 +1689,23 @@ async def hls_preset(mg: str, request: Request):
                        f'PROGRAM-ID=1,NAME="{name}"')
             out.append(variant_uri(t))
         master = "\n".join(out) + "\n"
-    return Response(master, media_type="application/vnd.apple.mpegurl")
+    return Response(master, media_type="application/vnd.apple.mpegurl",
+                    headers={"Cache-Control": "no-cache",
+                             "Access-Control-Allow-Origin": "*"})
+
+
+@app.options(f"{ONLINE_PREFIX}/{{rest:path}}")
+@app.options("/v/api/v1/media/range/{rest:path}")
+async def hls_cors_preflight(rest: str):
+    # 移动/TV 等跨域播放端在拉 m3u8/seg/key 前会先发 OPTIONS；必须本服务直接应答，
+    # 否则兜底透传给官方后端（返回 SPA HTML 且无 CORS 头）→ 客户端判跨域失败。
+    return Response(status_code=204, headers={
+        "Access-Control-Allow-Origin": "*",
+        "Access-Control-Allow-Methods": "GET, HEAD, OPTIONS",
+        "Access-Control-Allow-Headers": "*",
+        "Access-Control-Max-Age": "3600",
+        "Content-Length": "0",
+    })
 
 
 _PROVIDER_CN = {
@@ -1659,7 +1912,12 @@ async def hls_main(mg: str, request: Request):
     picked = _pick_episode(mg, request)
     if not picked:
         return Response("not found", status_code=404)
+    return await _render_main(mg, picked, request)
+
+
+async def _render_main(mg: str, picked: dict, request: Request):
     await _resolve_if_needed(picked, request)
+    _seg_base = str(request.base_url).rstrip("/")
     src_url, headers = picked["url"], picked["headers"]
     # 跟随嵌套 master（如 index.m3u8 -> 3000k/hls/mixed.m3u8），最多 4 层
     cur, text = src_url, None
@@ -1727,14 +1985,14 @@ async def hls_main(mg: str, request: Request):
             def repl(m):
                 uri = m.group(1)
                 absu = urllib.parse.urljoin(base_url, uri)
-                return f'URI="{_seg_url(mg, absu, sel_qs)}"'
+                return f'URI="{_seg_url(mg, absu, sel_qs, _seg_base)}"'
             raw = re.sub(r'URI="([^"]+)"', repl, raw)
             out_lines.append(raw)
         elif line.startswith("#EXT-X-MAP"):
             def repl(m):
                 uri = m.group(1)
                 absu = urllib.parse.urljoin(base_url, uri)
-                return f'URI="{_seg_url(mg, absu, sel_qs)}"'
+                return f'URI="{_seg_url(mg, absu, sel_qs, _seg_base)}"'
             raw = re.sub(r'URI="([^"]+)"', repl, raw)
             out_lines.append(raw)
         elif line.startswith("#") or not line:
@@ -1751,7 +2009,7 @@ async def hls_main(mg: str, request: Request):
                     + (f"&{sel_qs}" if sel_qs else ""))
                 seg_i += 1
             else:
-                out_lines.append(_seg_url(mg, absu, sel_qs))
+                out_lines.append(_seg_url(mg, absu, sel_qs, _seg_base))
     if seg_urls and not dseg_ctx:
         prev = _pf_pl.get(mg)
         if not prev or prev["urls"] != seg_urls:
@@ -1765,12 +2023,47 @@ async def hls_main(mg: str, request: Request):
             for old in sorted(_pf_pl, key=lambda k: _pf_pl[k]["ts"])[:-4]:
                 _pf_pl.pop(old, None)
                 _pf_clear_mg(old)
+
+        # 首片预热：App 播放器对第一个分片超时很短，先缓存前 4 片
+        async def _warm_first(mg=mg, urls=seg_urls,
+                             headers=dict(picked.get("headers") or {})):
+            for i in range(min(4, len(urls))):
+                u = b64e(urls[i])
+                if (mg, u) in _pf_cache or (mg, u) in _pf_inflight:
+                    continue
+                task = asyncio.create_task(_pf_fetch(mg, u, urls, i, headers))
+                _pf_inflight[(mg, u)] = task
+                await task
+        try:
+            asyncio.create_task(_warm_first())
+        except Exception:
+            pass
     body = "\n".join(out_lines) + "\n"
+    hdrs = {"Cache-Control": "no-cache",
+            "Access-Control-Allow-Origin": "*"}
+    rng = request.headers.get("range")
+    if rng and rng.startswith("bytes="):
+        raw = body.encode()
+        total = len(raw)
+        try:
+            spec = rng.split("=", 1)[1]
+            a, _, b = spec.partition("-")
+            start = int(a) if a else 0
+            end = int(b) if b else total - 1
+            end = min(end, total - 1)
+            if start <= end < total:
+                return Response(raw[start:end + 1], status_code=206,
+                                media_type="application/vnd.apple.mpegurl",
+                                headers={**hdrs,
+                                         "Content-Range": f"bytes {start}-{end}/{total}",
+                                         "Accept-Ranges": "bytes"})
+        except Exception:
+            pass
     return Response(body, media_type="application/vnd.apple.mpegurl",
-                    headers={"Cache-Control": "no-cache",
-                             "Access-Control-Allow-Origin": "*"})
+                    headers=hdrs)
 
 
+@app.get(f"{ONLINE_PREFIX}/{{mg}}/seg.ts")
 @app.get(f"{ONLINE_PREFIX}/{{mg}}/seg")
 async def hls_seg(mg: str, request: Request):
     u = request.query_params.get("u", "")

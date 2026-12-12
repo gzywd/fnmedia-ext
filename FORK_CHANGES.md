@@ -211,6 +211,19 @@ future；后台任务随后 `set_result` 抛 `InvalidStateError` → 500 → 客
 - 状态可观测：`GET /v/api/ext/status` 返回 `prefetch.segments/bytes/limit_bytes/window`。
 - 实测：命中缓存 TTFB 约 5ms（未命中约 550ms）；预取 23 片约 15MB。
 
+### 19. 影视 0.9.9 STRM 播放修复（2026-12-12）
+
+- 背景：影视升 0.9.9 后，APP 点豆瓣墙（strm）立即报「STRM 直连播放异常(-99985)」；网页正常。
+- 根因：飞牛 0.9.x 的 **STRM 302 直连不支持 HLS/m3u8**（LibreTV/SmartStrm 实证）。
+- 修复：
+  - strm 统一为 `/chartplay/<guid>/main.m3u8`（剧集 `…/ep<N>/main.m3u8`）；
+  - `/v/api/v1/stream` 返回的直链置 `is_m3u8=true`（含夸克 `.mp4` 实际落地 HLS 的探测）；
+  - 清单内分片改**绝对 URL** 且保留 `.ts`；清单支持 **Range(206)**；
+  - 清单构建后台**预热前 4 片**（首片 TTFB 2.5s → 0.02s）；
+  - `chartstrm.py` 模板同步，批量改写全墙 1710 条 strm；
+  - 同步 `item_media.size/mod_time`（353 条旧元数据），DB 备份 `trimmedia.db.bak-20261212`。
+- 详见 `docs/STRM_HLS_FIX_20261212.md`。
+
 ## 注意
 
 - 只修改 `proxy/app.py`，不动官方二进制 / nginx / 数据库，卸载扩展仍可完整还原。

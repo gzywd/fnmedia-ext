@@ -148,7 +148,7 @@ def sync_strm() -> dict:
                 for i, _eg in enumerate(egs):
                     fn = f"{title} - S01E{i + 1:02d}.strm"
                     ep_files.add(fn)
-                    url = f"{BASE_URL}/chartplay/{guid}/ep{i}.m3u8\n"
+                    url = f"{BASE_URL}/chartplay/{guid}/ep{i}/main.m3u8\n"
                     f = sd / fn
                     if not f.exists() or f.read_text() != url:
                         f.write_text(url)
@@ -164,7 +164,7 @@ def sync_strm() -> dict:
                 # ---- 单文件结构（电影 / 未解析剧集）----
                 fn = f"{stem}.strm"
                 want_files.add(fn)
-                url = f"{BASE_URL}/chartplay/{guid}.m3u8\n"
+                url = f"{BASE_URL}/chartplay/{guid}/main.m3u8\n"
                 f = sub / fn
                 if not f.exists() or f.read_text() != url:
                     f.write_text(url)
