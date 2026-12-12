@@ -184,7 +184,8 @@ async def _access(request: Request, call_next):
                   (p + ("?" + request.url.query if request.url.query else ""))[:120],
                   resp.status_code)
     # 临时诊断（2026-12-12）：播放路径记录 UA/Origin，区分 App 与网页客户端
-    if p.startswith(ONLINE_PREFIX) or p.startswith("/chartplay") or p in (
+    if (p.startswith(ONLINE_PREFIX) and not p.endswith("/seg.ts")
+            and "/dseg" not in p) or p.startswith("/chartplay") or p in (
             "/v/api/v1/stream", "/v/api/v1/stream/list", "/v/api/v1/play/play",
             "/v/api/v1/play/info", "/v/api/v1/media/range") or \
             p.startswith("/v/api/v1/media/range/") or \
@@ -1309,10 +1310,6 @@ async def stream_post(request: Request):
         _log.info("[dbg-fwd] stream mg=%r body=%r", mg,
                   {k: body.get(k) for k in ("item_guid", "media_guid", "video_guid", "guid")})
         r = await forward_upstream(request)
-        try:
-            _log.info("[stream-body] %s", bytes(r.body)[:900].decode("utf-8", "ignore"))
-        except Exception:
-            pass
         return await _fix_direct_links(request, r)
     if target.get("kind") == "episode":
         sl = inj.episode_stream_list(target)
